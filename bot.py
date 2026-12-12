@@ -10,11 +10,11 @@ import requests
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "")
 SEEN_FILE = Path("seen_jobs.json")
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; InternshipTrackerBot/1.0)"}
 
-# 1. Role & Internship Filters
 ROLE_KEYWORDS = [
     "machine learning",
     "data science",
@@ -27,19 +27,16 @@ ROLE_KEYWORDS = [
 ]
 INTERN_SIGNALS = ["intern", "internship", "trainee"]
 
-# 2. Paid-Only Filter
 PAID_SIGNALS = [
     "paid", "stipend", "₹", "rs.", "inr", "lpa", "$", "usd",
     "/month", "/hr", "per month", "compensation", "salary"
 ]
 UNPAID_SIGNALS = ["unpaid", "no stipend", "without stipend", "volunteer"]
 
-# 3. Location Rules: (Noida/Ghaziabad/Delhi + Hybrid) OR (Work From Home / Remote)
 NCR_CITIES = ["noida", "ghaziabad", "delhi", "new delhi", "ncr"]
 HYBRID_SIGNALS = ["hybrid", "work from office", "wfo", "on-site", "onsite"]
 WFH_SIGNALS = ["work from home", "wfh", "remote", "100% remote", "anywhere"]
 
-# 4. Your Tech Stack (used to score & highlight matching roles)
 YOUR_SKILLS = [
     "python", "sql", "tensorflow", "deep learning",
     "docker", "git", "data structures", "machine learning"
@@ -66,7 +63,6 @@ def make_id(title: str, company: str, url: str) -> str:
 
 
 def classify_location(text: str) -> str | None:
-    """Returns 'WFH / Remote', 'Delhi NCR (Hybrid)', or None if rejected."""
     is_wfh = any(w in text for w in WFH_SIGNALS)
     is_ncr = any(c in text for c in NCR_CITIES)
     is_hybrid = any(h in text for h in HYBRID_SIGNALS)
@@ -83,19 +79,16 @@ def classify_location(text: str) -> str | None:
 def evaluate_job(job: dict) -> dict | None:
     full_text = f"{job['title']} {job['location']} {job['description']}".lower()
 
-    # Must be an internship in ML / DS / Data Analytics
     if not any(i in full_text for i in INTERN_SIGNALS):
         return None
     if not any(r in full_text for r in ROLE_KEYWORDS):
         return None
 
-    # Must be paid (exclude explicitly unpaid)
+    # Block explicitly unpaid internships; label whether pay is explicitly mentioned
     if any(u in full_text for u in UNPAID_SIGNALS):
         return None
-    if not any(p in full_text for p in PAID_SIGNALS):
-        return None
+    has_explicit_pay = any(p in full_text for p in PAID_SIGNALS)
 
-    # Must match your location rules
     work_mode = classify_location(full_text)
     if not work_mode:
         return None
@@ -104,6 +97,7 @@ def evaluate_job(job: dict) -> dict | None:
     return {
         **job,
         "work_mode": work_mode,
+        "pay_status": "Paid / Stipend Mentioned" if has_explicit_pay else "Not specified (No unpaid tag)",
         "matched_skills": matched_skills,
     }
 
@@ -155,16 +149,15 @@ def fetch_arbeitnow() -> list[dict]:
 
 
 def fetch_google_rss_feeds() -> list[dict]:
-    """Queries fresh public job postings via RSS without scraping blocked portals."""
     queries = [
-        '"machine learning intern" OR "data science intern" (Noida OR Ghaziabad OR Delhi) hybrid stipend',
-        '"data analytics intern" OR "data analyst intern" (Noida OR Ghaziabad OR Delhi) hybrid paid',
-        '"machine learning intern" OR "data science intern" "work from home" India stipend',
-        '"data analytics intern" OR "data analyst intern" "work from home" India paid',
+        '"machine learning intern" OR "data science intern" (Noida OR Ghaziabad OR Delhi) hybrid',
+        '"data analytics intern" OR "data analyst intern" (Noida OR Ghaziabad OR Delhi) hybrid',
+        '"machine learning intern" OR "data science intern" "work from home" India',
+        '"data analytics intern" OR "data analyst intern" "work from home" India',
     ]
     jobs = []
     for q in queries:
-        rss_url = f"https://news.google.com/rss/search?q={quote_plus(q)}+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
+        rss_url = f"https://news.google.com/rss/search?q={quote_plus(q)}+when:3d&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             r = requests.get(rss_url, headers=HEADERS, timeout=15)
             root = ET.fromstring(r.text)
@@ -187,16 +180,7 @@ def fetch_google_rss_feeds() -> list[dict]:
     return jobs
 
 
-def send_telegram(job: dict) -> None:
-    skills_str = ", ".join(s.title() for s in job["matched_skills"]) or "General ML/DS"
-    text = (
-        f"🚀 <b>New Paid Internship Alert</b>\n\n"
-        f"<b>Role:</b> {job['title']}\n"
-        f"<b>Company/Source:</b> {job['company']}\n"
-        f"<b>Mode:</b> {job['work_mode']}\n"
-        f"<b>Stack Match:</b> {skills_str}\n\n"
-        f"🔗 <a href=\"{job['url']}\">View & Apply</a>"
-    )
+def send_telegram_text(text: str) -> None:
     resp = requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
         json={
@@ -208,6 +192,20 @@ def send_telegram(job: dict) -> None:
         timeout=15,
     )
     resp.raise_for_status()
+
+
+def send_telegram(job: dict) -> None:
+    skills_str = ", ".join(s.title() for s in job["matched_skills"]) or "General ML/DS"
+    text = (
+        f"🚀 <b>New Internship Alert</b>\n\n"
+        f"<b>Role:</b> {job['title']}\n"
+        f"<b>Company/Source:</b> {job['company']}\n"
+        f"<b>Mode:</b> {job['work_mode']}\n"
+        f"<b>Pay Info:</b> {job['pay_status']}\n"
+        f"<b>Stack Match:</b> {skills_str}\n\n"
+        f"🔗 <a href=\"{job['url']}\">View & Apply</a>"
+    )
+    send_telegram_text(text)
 
 
 def main() -> None:
@@ -228,7 +226,12 @@ def main() -> None:
         time.sleep(1)
 
     save_seen(seen)
-    print(f"Checked {len(candidates)} listings. Sent {sent} new alert(s).")
+    summary = f"Checked {len(candidates)} listings. Sent {sent} new alert(s)."
+    print(summary)
+
+    # Send a confirmation ping on manual test runs if 0 alerts matched
+    if EVENT_NAME == "workflow_dispatch" and sent == 0:
+        send_telegram_text(f"✅ <b>InternBot Test Successful</b>\n{summary}")
 
 
 if __name__ == "__main__":
