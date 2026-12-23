@@ -13,7 +13,7 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "")
 SEEN_FILE = Path("seen_jobs.json")
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; InternshipTrackerBot/1.0)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; InternshipTrackerBot/2.0)"}
 
 ROLE_KEYWORDS = [
     "machine learning",
@@ -25,7 +25,24 @@ ROLE_KEYWORDS = [
     "ai intern",
     "ml intern",
 ]
-INTERN_SIGNALS = ["intern", "internship", "trainee"]
+INTERN_SIGNALS = ["intern", "internship", "trainee", "fresher", "entry level", "entry-level"]
+
+# Experienced / senior roles block karne ke liye
+EXPERIENCE_BLOCK_PATTERNS = [
+    r"\bsenior\b",
+    r"\bsr\.?\b",
+    r"\blead\b",
+    r"\bmanager\b",
+    r"\bprincipal\b",
+    r"\bstaff\b",
+    r"\barchitect\b",
+    r"\bdirector\b",
+    r"\bhead of\b",
+    r"\bvp\b",
+    r"\b\d+\s*\+\s*(?:yrs|years|year)\b",
+    r"\b(?:2|3|4|5|6|7|8|9|10)\s*(?:-|to)\s*\d+\s*(?:yrs|years|year)\b",
+    r"\bminimum\s+[2-9]\s+years\b",
+]
 
 PAID_SIGNALS = [
     "paid", "stipend", "₹", "rs.", "inr", "lpa", "$", "usd",
@@ -41,6 +58,10 @@ YOUR_SKILLS = [
     "python", "sql", "tensorflow", "deep learning",
     "docker", "git", "data structures", "machine learning"
 ]
+
+# Optional: Apne target companies ke Greenhouse/Lever board slugs add kar sakte ho
+GREENHOUSE_BOARDS: list[str] = []
+LEVER_BOARDS: list[str] = []
 
 
 def load_seen() -> set[str]:
@@ -76,19 +97,23 @@ def classify_location(text: str) -> str | None:
     return None
 
 
+def is_experienced_role(text: str) -> bool:
+    return any(re.search(pat, text) for pat in EXPERIENCE_BLOCK_PATTERNS)
+
+
 def evaluate_job(job: dict) -> dict | None:
     full_text = f"{job['title']} {job['location']} {job['description']}".lower()
 
+    if is_experienced_role(full_text):
+        return None
     if not any(i in full_text for i in INTERN_SIGNALS):
         return None
     if not any(r in full_text for r in ROLE_KEYWORDS):
         return None
-
-    # Block explicitly unpaid internships; label whether pay is explicitly mentioned
     if any(u in full_text for u in UNPAID_SIGNALS):
         return None
-    has_explicit_pay = any(p in full_text for p in PAID_SIGNALS)
 
+    has_explicit_pay = any(p in full_text for p in PAID_SIGNALS)
     work_mode = classify_location(full_text)
     if not work_mode:
         return None
@@ -148,12 +173,15 @@ def fetch_arbeitnow() -> list[dict]:
     return jobs
 
 
-def fetch_google_rss_feeds() -> list[dict]:
+def fetch_platform_rss_feeds() -> list[dict]:
+    """LinkedIn, Naukri, Internshala, Wellfound aur NCR/WFH queries via Google News RSS."""
     queries = [
-        '"machine learning intern" OR "data science intern" (Noida OR Ghaziabad OR Delhi) hybrid',
-        '"data analytics intern" OR "data analyst intern" (Noida OR Ghaziabad OR Delhi) hybrid',
-        '"machine learning intern" OR "data science intern" "work from home" India',
-        '"data analytics intern" OR "data analyst intern" "work from home" India',
+        'site:linkedin.com/jobs (intern OR internship OR fresher) ("machine learning" OR "data science" OR "data analyst") (Noida OR Ghaziabad OR Delhi OR remote)',
+        'site:naukri.com (intern OR internship OR fresher) ("machine learning" OR "data science" OR "data analytics") (Noida OR Ghaziabad OR Delhi OR remote)',
+        'site:internshala.com ("machine learning" OR "data science" OR "data analytics") ("work from home" OR Noida OR Delhi OR Ghaziabad)',
+        'site:wellfound.com (intern OR internship) ("machine learning" OR "data science" OR "data analyst") (India OR remote OR Delhi)',
+        '("machine learning intern" OR "data science intern" OR "data analytics intern") (Noida OR Ghaziabad OR Delhi) hybrid',
+        '("machine learning intern" OR "data science intern" OR "data analytics intern") "work from home" India',
     ]
     jobs = []
     for q in queries:
@@ -172,11 +200,59 @@ def fetch_google_rss_feeds() -> list[dict]:
                     "location": q,
                     "url": link,
                     "description": f"{title} {desc}",
-                    "source": "India Feed",
+                    "source": source,
                 })
             time.sleep(1)
         except Exception as e:
             print(f"RSS fetch error: {e}")
+    return jobs
+
+
+def fetch_greenhouse_boards() -> list[dict]:
+    jobs = []
+    for slug in GREENHOUSE_BOARDS:
+        try:
+            r = requests.get(
+                f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
+                headers=HEADERS,
+                timeout=15,
+            )
+            for item in r.json().get("jobs", []):
+                loc = (item.get("location") or {}).get("name", "")
+                jobs.append({
+                    "title": item.get("title", ""),
+                    "company": slug,
+                    "location": loc,
+                    "url": item.get("absolute_url", ""),
+                    "description": clean_html(item.get("content", "")),
+                    "source": f"Greenhouse:{slug}",
+                })
+        except Exception as e:
+            print(f"Greenhouse error ({slug}): {e}")
+    return jobs
+
+
+def fetch_lever_boards() -> list[dict]:
+    jobs = []
+    for slug in LEVER_BOARDS:
+        try:
+            r = requests.get(
+                f"https://api.lever.co/v0/postings/{slug}?mode=json",
+                headers=HEADERS,
+                timeout=15,
+            )
+            for item in r.json():
+                loc = (item.get("categories") or {}).get("location", "")
+                jobs.append({
+                    "title": item.get("text", ""),
+                    "company": slug,
+                    "location": loc,
+                    "url": item.get("hostedUrl", ""),
+                    "description": clean_html(item.get("descriptionPlain", "")),
+                    "source": f"Lever:{slug}",
+                })
+        except Exception as e:
+            print(f"Lever error ({slug}): {e}")
     return jobs
 
 
@@ -197,9 +273,9 @@ def send_telegram_text(text: str) -> None:
 def send_telegram(job: dict) -> None:
     skills_str = ", ".join(s.title() for s in job["matched_skills"]) or "General ML/DS"
     text = (
-        f"🚀 <b>New Internship Alert</b>\n\n"
+        f"🚀 <b>New Fresher Internship Alert</b>\n\n"
         f"<b>Role:</b> {job['title']}\n"
-        f"<b>Company/Source:</b> {job['company']}\n"
+        f"<b>Platform/Company:</b> {job['company']}\n"
         f"<b>Mode:</b> {job['work_mode']}\n"
         f"<b>Pay Info:</b> {job['pay_status']}\n"
         f"<b>Stack Match:</b> {skills_str}\n\n"
@@ -210,7 +286,13 @@ def send_telegram(job: dict) -> None:
 
 def main() -> None:
     seen = load_seen()
-    candidates = fetch_remotive() + fetch_arbeitnow() + fetch_google_rss_feeds()
+    candidates = (
+        fetch_remotive()
+        + fetch_arbeitnow()
+        + fetch_platform_rss_feeds()
+        + fetch_greenhouse_boards()
+        + fetch_lever_boards()
+    )
     sent = 0
 
     for raw in candidates:
@@ -226,10 +308,9 @@ def main() -> None:
         time.sleep(1)
 
     save_seen(seen)
-    summary = f"Checked {len(candidates)} listings. Sent {sent} new alert(s)."
+    summary = f"Checked {len(candidates)} listings. Sent {sent} new fresher alert(s)."
     print(summary)
 
-    # Send a confirmation ping on manual test runs if 0 alerts matched
     if EVENT_NAME == "workflow_dispatch" and sent == 0:
         send_telegram_text(f"✅ <b>InternBot Test Successful</b>\n{summary}")
 
